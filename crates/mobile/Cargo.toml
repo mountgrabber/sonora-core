@@ -43,6 +43,7 @@ subsonic.workspace = true
 tidal.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
+yandex.workspace = true
 youtube.workspace = true
 
 [dev-dependencies]

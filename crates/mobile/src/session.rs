@@ -335,6 +335,7 @@ impl Accounts {
             Arc::new(subsonic::SubsonicProvider::new()),
             Arc::new(jellyfin::JellyfinProvider::new()),
             Arc::new(plex::PlexProvider::new()),
+            Arc::new(yandex::YandexProvider::new()),
         ];
         let mut providers = Vec::new();
         for service in services {
