@@ -35,6 +35,7 @@ storage = { path = "crates/storage" }
 subsonic = { path = "crates/subsonic" }
 tidal = { path = "crates/tidal" }
 widevine = { path = "crates/widevine" }
+yandex = { path = "crates/yandex" }
 youtube = { path = "crates/youtube" }
 
 alsa = "0.11"
