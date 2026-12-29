@@ -310,7 +310,7 @@ pub struct Played {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct PlayLog {
     pub plays: Vec<Played>,
-    /// Whether the provider holds older plays than these.
+    /// Always false, since `plays` has every play. The apps still read it.
     pub more: bool,
     /// Whether these are the plays of every device and account, as a Sonora account keeps them.
     pub everywhere: bool,

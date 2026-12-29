@@ -2302,9 +2302,8 @@ async fn the_history_notes_each_play_once_and_outlives_a_restart() {
     assert_eq!(names(&again), ["b", "a"], "another profile keeps its own");
     again.remove("one:ada", "b");
     assert_eq!(names(&again), ["a"]);
-    again.leave("one");
     again.settle();
-    assert_eq!(names(&open()), ["a"], "a sign-out keeps the plays");
+    assert_eq!(names(&open()), ["a"]);
 }
 
 #[tokio::test]

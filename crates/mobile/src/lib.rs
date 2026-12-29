@@ -520,7 +520,6 @@ impl Sonora {
     pub fn sign_out(&self, slug: String) {
         self.player.send(Command::Forget(slug.clone()));
         self.see_off(&slug);
-        self.history.leave(&slug);
         // A search that went on would leave what it finds for the next account.
         let searching = |(owner, _): &mut (String, AbortHandle)| *owner == slug;
         let search = self

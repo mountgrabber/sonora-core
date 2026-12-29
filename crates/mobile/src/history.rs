@@ -1,18 +1,15 @@
-//! The plays made on this phone and the ones a provider reports with their times, in the log the
-//! desktop app keeps as well. With a Sonora account the log holds the plays of every device and
+//! The plays made on this phone, in the log the desktop app keeps as well. With a Sonora account the log holds the plays of every device and
 //! account.
 
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use archive::history::{Applied, Edit, Logged, Store, now, remember};
-use logic::history::{LOCAL_LIMIT, dedupe, merge_recent};
-use music::{Plays, Track, TrackId};
+use archive::history::{Applied, Edit, Logged, Store, now};
+use music::{Track, TrackId};
 use serde::Deserialize;
 use spotify::SpotifyProvider;
 use storage::Database;
@@ -57,9 +54,13 @@ fn adopt(store: &Store, file: &Path) -> Result<()> {
 }
 
 /// The plays of the scope, with the covers of Spotify that the first versions kept tiny at the size
-/// lists show.
+/// lists show. Two plays of one song within a second are one of the list.
 fn plays(store: &Store, scope: &str) -> Result<Vec<Logged>> {
     let mut plays = store.plays(scope)?;
+    let mut seen = HashSet::new();
+    plays.retain(|Logged { provider, track }| {
+        seen.insert((provider.clone(), track.id.clone(), track.added_at))
+    });
     for Logged { track, .. } in &mut plays {
         if let Some(listed) = track.cover.as_deref().and_then(SpotifyProvider::listed_at) {
             track.cover = Some(listed.into());
@@ -68,47 +69,10 @@ fn plays(store: &Store, scope: &str) -> Result<Vec<Logged>> {
     Ok(plays)
 }
 
-/// Folds `recent`, what the service of the account `slug` remembers without a time, behind the
-/// plays that have one. Those of other accounts stand between its own by the time they were made.
-fn merged(slug: &str, plays: Vec<Logged>, recent: Vec<Track>) -> Vec<Logged> {
-    let (own, mut others): (Vec<Logged>, Vec<Logged>) =
-        plays.into_iter().partition(|play| play.provider == slug);
-    let mut own: Vec<Track> = own.into_iter().map(|play| play.track).collect();
-    dedupe(&mut own);
-    let made = own.len();
-    let mut own = merge_recent(Ok(recent), own, LOCAL_LIMIT);
-    let undated = own.split_off(made.min(own.len()));
-    let mut seen = HashSet::new();
-    others.retain(|Logged { provider, track }| {
-        seen.insert((provider.clone(), track.id.clone(), track.added_at))
-    });
-    let of_slug = |track| Logged {
-        provider: slug.to_owned(),
-        track,
-    };
-    let mut plays: Vec<Logged> = own.into_iter().map(of_slug).chain(others).collect();
-    plays.sort_by_key(|play| Reverse(play.track.added_at));
-    plays.extend(undated.into_iter().map(of_slug));
-    plays.truncate(LOCAL_LIMIT);
-    plays
-}
-
-/// How far a provider's own history has been read past its newest page, which is all a refresh
-/// reads again.
-#[derive(Default)]
-struct Paging {
-    /// The plays read past the newest page as the list was scrolled to its end, newest first.
-    older: Vec<Track>,
-    /// Where the page after the last one read starts, while there is one.
-    next: Option<String>,
-}
-
 /// A play log as a page shows it.
 pub(crate) struct Log {
     /// The plays, newest first. `added_at` is when each was made, where that is known.
     pub plays: Vec<Logged>,
-    /// Whether the provider holds older plays than these.
-    pub more: bool,
     /// Whether these are the plays of every device and account, as a Sonora account keeps them.
     pub everywhere: bool,
 }
@@ -124,7 +88,6 @@ pub(crate) struct History {
     store: Store,
     /// Raised by every change made here.
     edits: Arc<Notify>,
-    paging: Mutex<HashMap<String, Paging>>,
 }
 
 impl History {
@@ -150,7 +113,6 @@ impl History {
             jobs,
             store,
             edits: Arc::default(),
-            paging: Mutex::default(),
         }
     }
 
@@ -203,10 +165,6 @@ impl History {
         answered.await.context("the history has stopped")?
     }
 
-    fn paging(&self) -> MutexGuard<'_, HashMap<String, Paging>> {
-        self.paging.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Gives `profile` the plays an earlier version kept for the account `slug` without saying
     /// whose they were. There are none left once a profile has them.
     pub fn claim(&self, slug: &str, profile: &str) {
@@ -241,12 +199,6 @@ impl History {
         });
     }
 
-    /// Forgets how far the service's own history of the account `slug` was read, which signed out.
-    /// The plays stay for the day its profile signs in again, as the desktop app keeps them.
-    pub fn leave(&self, slug: &str) {
-        self.paging().retain(|scope, _| slug_of(scope) != slug);
-    }
-
     /// The songs of a profile's plays, newest first.
     #[cfg(test)]
     pub fn names(&self, scope: &str) -> Vec<String> {
@@ -274,13 +226,12 @@ impl History {
         waited.recv().ok();
     }
 
-    /// The plays the log shows to a profile, newest first, without asking its provider.
+    /// The plays the log shows to a profile, newest first.
     pub async fn logged(&self, scope: &str) -> Result<Log> {
         let scope = scope.to_owned();
         self.ask(move |store| {
             Ok(Log {
                 plays: plays(store, &scope)?,
-                more: false,
                 everywhere: store.follows()?,
             })
         })
@@ -292,76 +243,6 @@ impl History {
         let (scope, track_id) = (scope.to_owned(), track_id.to_owned());
         self.ask(move |store| store.plays_of(&scope, slug_of(&scope), &track_id))
             .await
-    }
-
-    /// The log with `newest`, the newest page of what the provider itself remembers, folded in. A
-    /// provider that dates its plays has them kept in the log.
-    pub async fn opened(&self, scope: &str, newest: Plays) -> Result<Log> {
-        {
-            let mut paging = self.paging();
-            let paging = paging.entry(scope.to_owned()).or_default();
-            // A refresh reads the newest page only and keeps its place among the older ones.
-            if paging.older.is_empty() {
-                paging.next = newest.next.clone();
-            }
-        }
-        self.folded(scope, newest).await
-    }
-
-    /// Where the provider's next page of older plays starts, unless the oldest one is in.
-    pub fn next_page(&self, scope: &str) -> Option<String> {
-        self.paging().get(scope)?.next.clone()
-    }
-
-    /// Takes in the page of older plays that `next_page` pointed at.
-    pub async fn read_on(&self, scope: &str, newest: Plays, mut page: Plays) -> Result<Log> {
-        {
-            let mut paging = self.paging();
-            let paging = paging.entry(scope.to_owned()).or_default();
-            paging.next = page.next.take();
-            if !page.dated {
-                paging.older.append(&mut page.tracks);
-            }
-        }
-        if page.dated {
-            let (scope, edits) = (scope.to_owned(), self.edits.clone());
-            self.ask(move |store| {
-                keep(store, &scope, &mut page, &edits);
-                Ok(())
-            })
-            .await?;
-        }
-        self.folded(scope, newest).await
-    }
-
-    async fn folded(&self, scope: &str, mut newest: Plays) -> Result<Log> {
-        let (owned, edits) = (scope.to_owned(), self.edits.clone());
-        let (plays, everywhere, newest) = self
-            .ask(move |store| {
-                keep(store, &owned, &mut newest, &edits);
-                Ok((plays(store, &owned)?, store.follows()?, newest))
-            })
-            .await?;
-        let mut recent = newest.tracks;
-        if !newest.dated {
-            // The provider's word for when a song joined something else is not when it was played.
-            recent.iter_mut().for_each(|track| track.added_at = None);
-        }
-        let mut paging = self.paging();
-        let paging = paging.entry(scope.to_owned()).or_default();
-        recent.extend(paging.older.iter().cloned().map(|track| Track {
-            added_at: None,
-            ..track
-        }));
-        let plays = merged(slug_of(scope), plays, recent);
-        if plays.len() >= LOCAL_LIMIT {
-            paging.next = None;
-        }
-        Ok(Log {
-            plays,
-            more: paging.next.is_some(),
-            everywhere,
-        })
     }
 
     /// Removes the play of a track of the account `slug` made in the second `at`.
@@ -385,7 +266,6 @@ impl History {
     /// Removes every play of a profile from this device, or with a Sonora account everything that was
     /// played on any of them.
     pub async fn clear(&self, scope: &str) -> Result<()> {
-        self.paging().remove(scope);
         let (scope, edits) = (scope.to_owned(), self.edits.clone());
         self.ask(move |store| {
             if let Applied::Wiped(wiped) = store.apply(Edit::Wipe(scope)) {
@@ -395,13 +275,6 @@ impl History {
             Ok(())
         })
         .await
-    }
-}
-
-/// Keeps the plays of a provider that dates them in the log, which takes them out of `plays`.
-fn keep(store: &Store, scope: &str, plays: &mut Plays, edits: &Notify) {
-    if !remember(store, scope, Some(slug_of(scope)), plays).is_empty() {
-        edits.notify_one();
     }
 }
 
@@ -416,14 +289,6 @@ mod tests {
             playable: true,
             added_at: at,
             ..Default::default()
-        }
-    }
-
-    fn page(tracks: Vec<Track>, next: Option<&str>, dated: bool) -> Plays {
-        Plays {
-            tracks,
-            next: next.map(str::to_owned),
-            dated,
         }
     }
 
@@ -449,12 +314,9 @@ mod tests {
     #[tokio::test]
     async fn a_songs_plays_are_counted_with_the_last_of_them() {
         let (history, _) = fresh("counts");
-        let heard = page(
-            vec![song("a", Some(9_000)), song("a", Some(5_000))],
-            None,
-            true,
-        );
-        history.opened("youtube", heard).await.unwrap();
+        for at in [5_000_000, 9_000_000] {
+            history.note("youtube", song("a", None), Some(at));
+        }
         history.note("youtube", song("b", None), None);
         history.note("apple", song("a", None), None);
         let plays = history.plays_of("youtube", "a").await.unwrap();
@@ -463,163 +325,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_play_is_listed_and_the_providers_songs_follow() {
-        let (history, _) = fresh("folds");
-        for id in ["a", "b", "a"] {
-            history.note("youtube", song(id, None), None);
-            std::thread::sleep(Duration::from_millis(3));
+    async fn every_play_is_listed_once() {
+        let (history, _) = fresh("lists");
+        for (id, at) in [("a", 1_000), ("b", 2_000), ("a", 3_000), ("a", 3_001)] {
+            history.note("youtube", song(id, None), Some(at));
         }
         history.note("apple", song("other", None), None);
-        let heard = page(vec![song("b", Some(9)), song("c", Some(9))], None, false);
-        let log = history.opened("youtube", heard).await.unwrap();
+        let log = history.logged("youtube").await.unwrap();
         // The two plays of one song within a second are one line of the list.
-        assert_eq!(ids(&log)[0], "a");
-        assert_eq!(ids(&log).last().unwrap(), "c");
-        assert_eq!(log.plays.last().unwrap().track.added_at, None);
-        assert!(!log.more);
-    }
-
-    #[tokio::test]
-    async fn dated_plays_are_kept_once_and_not_after_a_removal() {
-        let (history, _) = fresh("dated");
-        let heard = || {
-            page(
-                vec![song("a", Some(1_000_000)), song("b", Some(999_000))],
-                None,
-                true,
-            )
-        };
-        assert_eq!(
-            ids(&history.opened("deezer", heard()).await.unwrap()),
-            ["a", "b"]
-        );
-        // The provider times the same play a little later the next time.
-        let again = page(vec![song("a", Some(1_000_100))], None, true);
-        assert_eq!(
-            ids(&history.opened("deezer", again).await.unwrap()),
-            ["a", "b"]
-        );
-        history
-            .remove_play("deezer", "deezer", "a", 1_000_000)
-            .await
-            .unwrap();
-        assert_eq!(
-            ids(&history.opened("deezer", heard()).await.unwrap()),
-            ["b"]
-        );
-        history.remove("deezer", "b");
-        assert!(
-            history
-                .opened("deezer", heard())
-                .await
-                .unwrap()
-                .plays
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cleared_history_stays_clear_until_something_plays() {
-        let (history, _) = fresh("clear");
-        let heard = || page(vec![song("a", Some(1_000_000))], None, true);
-        history.opened("deezer", heard()).await.unwrap();
-        history.clear("deezer").await.unwrap();
-        assert!(
-            history
-                .opened("deezer", heard())
-                .await
-                .unwrap()
-                .plays
-                .is_empty()
-        );
-        std::thread::sleep(Duration::from_millis(3));
-        history.note("deezer", song("a", None), None);
-        assert_eq!(
-            history.opened("deezer", heard()).await.unwrap().plays.len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn older_pages_follow_and_a_refresh_keeps_them() {
-        let (history, _) = fresh("pages");
-        let newest = || page(vec![song("a", None)], Some("two"), false);
-        assert!(history.opened("youtube", newest()).await.unwrap().more);
-        assert_eq!(history.next_page("youtube").as_deref(), Some("two"));
-        let log = history
-            .read_on(
-                "youtube",
-                newest(),
-                page(vec![song("b", None)], None, false),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            (ids(&log), log.more),
-            (vec!["a".to_owned(), "b".to_owned()], false)
-        );
-        let log = history.opened("youtube", newest()).await.unwrap();
-        assert_eq!(
-            (ids(&log), log.more),
-            (vec!["a".to_owned(), "b".to_owned()], false)
-        );
-    }
-
-    #[tokio::test]
-    async fn the_log_is_trimmed_to_its_limit() {
-        let (history, _) = fresh("trim");
-        let plays = (0..LOCAL_LIMIT as i64 + 3)
-            .map(|at| song(&at.to_string(), Some(at)))
-            .collect();
-        let kept = history
-            .opened("deezer", page(plays, None, true))
-            .await
-            .unwrap()
-            .plays;
-        assert_eq!(kept.len(), LOCAL_LIMIT);
-        assert_eq!(kept.last().unwrap().track.added_at, Some(3));
+        assert_eq!(ids(&log), ["a", "b", "a"]);
     }
 
     #[tokio::test]
     async fn with_a_sonora_account_the_plays_of_every_account_stand_in_one_list() {
         let (history, _) = fresh("everywhere");
-        let plays = |id: &str, at| page(vec![song(id, Some(at))], None, true);
-        history
-            .opened("deezer:ada", plays("1", 1_000))
-            .await
-            .unwrap();
-        history
-            .opened("tidal:ada", plays("1", 2_000))
-            .await
-            .unwrap();
-        history
-            .opened("deezer:ada", plays("2", 3_000))
-            .await
-            .unwrap();
-        let heard = || page(vec![song("1", None), song("3", None)], None, false);
-        let log = history.opened("deezer:ada", heard()).await.unwrap();
+        history.note("deezer:ada", song("1", None), Some(1_000_000));
+        history.note("tidal:ada", song("1", None), Some(2_000_000));
+        history.note("deezer:ada", song("2", None), Some(3_000_000));
+        let log = history.logged("deezer:ada").await.unwrap();
         assert_eq!(
             (ids(&log), log.everywhere),
-            (vec!["2".into(), "1".into(), "3".into()], false)
+            (vec!["2".into(), "1".into()], false)
         );
 
         history.ask(|store| store.join()).await.unwrap();
-        let log = history.opened("deezer:ada", heard()).await.unwrap();
+        let log = history.logged("deezer:ada").await.unwrap();
         let of: Vec<_> = log
             .plays
             .iter()
             .map(|play| (play.provider.as_str(), play.track.name.as_str()))
             .collect();
         assert!(log.everywhere);
-        assert_eq!(
-            of,
-            [
-                ("deezer", "2"),
-                ("tidal", "1"),
-                ("deezer", "1"),
-                ("deezer", "3")
-            ]
-        );
+        assert_eq!(of, [("deezer", "2"), ("tidal", "1"), ("deezer", "1")]);
         // One provider's song has the id of another one's.
         assert_eq!(
             history.plays_of("deezer:ada", "1").await.unwrap(),
@@ -646,7 +383,7 @@ mod tests {
         let entry = serde_json::json!([{ "provider": "subsonic", "at": 5, "track": track }]);
         std::fs::write(&file, entry.to_string()).unwrap();
         let history = History::open(file.clone(), Arc::new(Covers::in_memory()));
-        let log = history.opened("subsonic", Plays::default()).await.unwrap();
+        let log = history.logged("subsonic").await.unwrap();
         assert_eq!(log.plays[0].track.added_at, Some(5));
         assert_eq!(log.plays[0].track.cover.as_deref(), Some(cover));
         assert!(!file.exists());
@@ -657,14 +394,8 @@ mod tests {
     #[tokio::test]
     async fn plays_that_name_no_profile_go_to_the_first_one_signed_in() {
         let (history, _) = fresh("claim");
-        let heard = || {
-            page(
-                vec![song("old", Some(1_000_000)), song("gone", Some(999_000))],
-                None,
-                true,
-            )
-        };
-        history.opened("deezer", heard()).await.unwrap();
+        history.note("deezer", song("old", None), None);
+        history.note("deezer", song("gone", None), None);
         history.remove("deezer", "gone");
         history.note("deezer-2", song("beside", None), None);
         history.claim("deezer", "ada");
@@ -676,57 +407,5 @@ mod tests {
             ["beside"],
             "another account of the service keeps its own"
         );
-        // What was removed before the update stays out after it.
-        assert_eq!(
-            ids(&history.opened("deezer:ada", heard()).await.unwrap()),
-            ["old"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cleared_history_stays_clear_for_the_profile_that_takes_it_over() {
-        let (history, _) = fresh("horizon");
-        let heard = || page(vec![song("a", Some(1_000_000))], None, true);
-        history.clear("deezer").await.unwrap();
-        history.claim("deezer", "ada");
-        assert!(
-            history
-                .opened("deezer:ada", heard())
-                .await
-                .unwrap()
-                .plays
-                .is_empty()
-        );
-        assert_eq!(
-            history
-                .opened("deezer:bob", heard())
-                .await
-                .unwrap()
-                .plays
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_sign_out_keeps_the_plays_and_forgets_how_far_was_read() {
-        let (history, _) = fresh("leave");
-        for scope in ["youtube:ada", "youtube:bob"] {
-            history
-                .opened(scope, page(vec![], Some("two"), false))
-                .await
-                .unwrap();
-        }
-        history.note("youtube:ada", song("a", None), None);
-        history.leave("youtube");
-        assert_eq!(
-            (
-                history.next_page("youtube:ada"),
-                history.next_page("youtube:bob")
-            ),
-            (None, None)
-        );
-        assert_eq!(history.names("youtube:ada"), ["a"]);
-        assert!(history.names("youtube:bob").is_empty());
     }
 }

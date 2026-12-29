@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use logic::home::{
-    PLAYED_TITLE, RECENT_LIMIT, RETRIES, SmartPlaylistScan, blank, composed, editors_shelf,
-    library_mix, played_shelf, pruned, quick_picks, smart_playlists, stations_shelf,
+    RECENT_LIMIT, RETRIES, SmartPlaylistScan, blank, composed, editors_shelf, library_mix,
+    played_shelf, pruned, quick_picks, smart_playlists, stations_shelf,
 };
 use music::features::{EditorsPicks, Radio, SmartPlaylists, Stations};
 use music::{Album, GenreItem, GenreSection, Playlist, SectionLink, Track};
@@ -18,7 +18,6 @@ use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::borrowed;
-use crate::catalogue::heard;
 use crate::covers::Covers;
 use crate::guard::caught;
 use crate::history::Log;
@@ -84,8 +83,7 @@ struct Parts {
     sections: Vec<GenreSection>,
     released: Vec<Album>,
     editors: Option<GenreSection>,
-    /// What was played lately: at first what the phone logged, then with what the provider remembers
-    /// from other devices.
+    /// What the phone logged as played lately.
     played: Option<GenreSection>,
     /// Whether the provider plays the stations its feed lists.
     plays_stations: bool,
@@ -434,29 +432,6 @@ impl Read {
         });
     }
 
-    /// Adds what the provider remembers from other devices to what was played lately, unless it has
-    /// a shelf of that itself.
-    async fn recall(&self) {
-        if self
-            .state()
-            .0
-            .sections
-            .iter()
-            .any(|section| section.title == PLAYED_TITLE)
-        {
-            return;
-        }
-        let (Some(history), Some(scope)) =
-            (self.accounts.history.get(), self.accounts.scope(&self.slug))
-        else {
-            return;
-        };
-        match history.opened(&scope, heard(&self.signed).await).await {
-            Ok(log) => self.change(|parts| parts.played = played_shelf(&own(&self.slug, log))),
-            Err(error) => log::warn!("home: no plays to show: {error:#}"),
-        }
-    }
-
     /// Everything after the first answer that the page need not wait for.
     async fn finish(&self) {
         for pause in RETRIES {
@@ -470,7 +445,7 @@ impl Read {
             self.mix().await;
             self.change(|parts| parts.mixed = true);
         };
-        futures::join!(self.dress(), mix, self.recall());
+        futures::join!(self.dress(), mix);
         let lacking = {
             let state = self.state();
             let listed = state
@@ -622,7 +597,7 @@ fn identity(item: &GenreItem) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use logic::home::{EDITORS_TITLE, RELEASES_TITLE, STATIONS_TITLE};
+    use logic::home::{EDITORS_TITLE, PLAYED_TITLE, RELEASES_TITLE, STATIONS_TITLE};
 
     use music::{ArtistRef, ItemId, TrackId};
 
