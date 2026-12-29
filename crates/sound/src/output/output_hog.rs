@@ -11,6 +11,20 @@ pub(crate) use elsewhere::Hog;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::Hog;
 
+/// Whether the device with cpal id `id` reaches the system over AirPlay. AVFoundation's
+/// spatial renderer never takes audio for an AirPlay route, so such a device plays through the
+/// plain AudioUnit stream instead.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_airplay(id: &str) -> bool {
+    macos::is_airplay(id)
+}
+
+/// AirPlay routes are CoreAudio's, so elsewhere no device is one.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_airplay(_id: &str) -> bool {
+    false
+}
+
 /// The rate to run a device at for a track made at `track` Hz, out of the `available` rates it
 /// offers. The track's own when the device has it, otherwise the nearest rate above that is a
 /// whole multiple of it, which resamples cleanly, otherwise the highest the device offers. `None`
@@ -77,7 +91,8 @@ mod macos {
         AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
         AudioObjectPropertyAddress, AudioObjectSetPropertyData,
         kAudioDevicePropertyAvailableNominalSampleRates, kAudioDevicePropertyHogMode,
-        kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyTransportType,
+        kAudioDeviceTransportTypeAirPlay, kAudioHardwarePropertyTranslateUIDToDevice,
         kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
         kAudioObjectUnknown,
     };
@@ -286,6 +301,18 @@ mod macos {
             )
         };
         check(status)
+    }
+
+    /// Whether the device with cpal id `id` reports CoreAudio's AirPlay transport.
+    pub(crate) fn is_airplay(id: &str) -> bool {
+        let Ok(parsed) = id.parse::<cpal::DeviceId>() else {
+            return false;
+        };
+        let Ok(Some(object)) = translate(parsed.id()) else {
+            return false;
+        };
+        get::<u32>(object, kAudioDevicePropertyTransportType)
+            .is_ok_and(|transport| transport == kAudioDeviceTransportTypeAirPlay)
     }
 
     /// The device whose UID is `uid`, or `None` when none is connected.

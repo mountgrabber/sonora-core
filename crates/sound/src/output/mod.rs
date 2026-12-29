@@ -1488,9 +1488,10 @@ fn exclusive_chosen(id: &str) -> bool {
 
 /// Whether a stream on the device with cpal id `id` plays through AVFoundation, so macOS offers
 /// Spatialize Stereo for it: on macOS, unless the device is chosen for direct output, which
-/// Sonora plays on untouched.
+/// Sonora plays on untouched, or is an AirPlay route, whose AVFoundation renderer never takes
+/// audio and would stall the stream.
 fn wants_spatial(id: &str) -> bool {
-    cfg!(target_os = "macos") && !direct_chosen(id)
+    cfg!(target_os = "macos") && !direct_chosen(id) && !output_hog::is_airplay(id)
 }
 
 /// Whether a stream on the device with cpal id `id` should hold it exclusively now: its direct
