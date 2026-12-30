@@ -2,17 +2,22 @@
 //!
 //! reqwest builds a fresh certificate verifier for each client, and on Linux that reads and
 //! parses the whole system root store each time. A client from [`client`] or [`preconfigure`]
-//! shares one verifier instead. It reads the store once, on the first handshake that needs it,
-//! rather than on whichever thread builds the client.
+//! shares one verifier instead. It reads the store on the first handshake that needs it, rather
+//! than on whichever thread builds the client, and again when a server's authority is not in it.
 
 use std::fmt;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_platform_verifier::Verifier;
+
+/// How long a read of the root store counts as current. A handshake that fails sooner does not
+/// read it again, so a server nobody trusts cannot make every attempt parse the whole store.
+const CURRENT_FOR: Duration = Duration::from_secs(5);
 
 /// The setup reqwest would build for a client with its defaults, around the shared verifier.
 /// `None` when the crypto provider refused it, which leaves clients to reqwest's own setup.
@@ -32,10 +37,15 @@ static WEBSOCKET: LazyLock<Option<Arc<ClientConfig>>> = LazyLock::new(|| {
     Some(Arc::new(config))
 });
 
-/// The platform verifier, made the first time a handshake needs it.
+type Loaded = Result<Arc<dyn ServerCertVerifier>, rustls::Error>;
+
+/// The platform verifier, made the first time a handshake needs it. It is made again when it
+/// could not be made or does not know an authority, which the user may have installed since.
 struct Roots {
     provider: Arc<CryptoProvider>,
-    verifier: OnceLock<Result<Verifier, rustls::Error>>,
+    load: fn(Arc<CryptoProvider>) -> Loaded,
+    current_for: Duration,
+    held: Mutex<Option<(Loaded, Instant)>>,
 }
 
 /// A client with reqwest's defaults and the shared verifier. Clones share one connection pool,
@@ -61,11 +71,35 @@ pub fn websocket() -> Option<Arc<ClientConfig>> {
 }
 
 impl Roots {
-    fn verifier(&self) -> Result<&Verifier, rustls::Error> {
-        self.verifier
-            .get_or_init(|| Verifier::new(self.provider.clone()))
-            .as_ref()
-            .map_err(Clone::clone)
+    fn new(
+        provider: Arc<CryptoProvider>,
+        load: fn(Arc<CryptoProvider>) -> Loaded,
+        current_for: Duration,
+    ) -> Self {
+        Self {
+            provider,
+            load,
+            current_for,
+            held: Mutex::new(None),
+        }
+    }
+
+    fn verifier(&self) -> Loaded {
+        self.verifier_unless(Result::is_err)
+    }
+
+    /// The verifier held, or one made anew when there is none or when `stale` refuses the one
+    /// held and that is no longer current.
+    fn verifier_unless(&self, stale: impl Fn(&Loaded) -> bool) -> Loaded {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((loaded, read)) = held.as_ref()
+            && (read.elapsed() < self.current_for || !stale(loaded))
+        {
+            return loaded.clone();
+        }
+        let loaded = (self.load)(self.provider.clone());
+        *held = Some((loaded.clone(), Instant::now()));
+        loaded
     }
 }
 
@@ -84,13 +118,21 @@ impl ServerCertVerifier for Roots {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.verifier()?.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )
+        let verify = |verifier: &dyn ServerCertVerifier| {
+            verifier.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        };
+        let verifier = self.verifier()?;
+        let verified = verify(&*verifier);
+        let Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) = verified
+        else {
+            return verified;
+        };
+        let fresh = self
+            .verifier_unless(|held| held.as_ref().is_ok_and(|held| Arc::ptr_eq(held, &verifier)))?;
+        match Arc::ptr_eq(&fresh, &verifier) {
+            true => verified,
+            false => verify(&*fresh),
+        }
     }
 
     fn verify_tls12_signature(
@@ -122,15 +164,16 @@ impl ServerCertVerifier for Roots {
     }
 }
 
+fn platform(provider: Arc<CryptoProvider>) -> Loaded {
+    Ok(Arc::new(Verifier::new(provider)?))
+}
+
 /// Builds the shared setup with the crypto provider the app installed, or ring when none is.
 fn config() -> Option<ClientConfig> {
     let provider = CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    let roots = Arc::new(Roots {
-        provider: provider.clone(),
-        verifier: OnceLock::new(),
-    });
+    let roots = Arc::new(Roots::new(provider.clone(), platform, CURRENT_FOR));
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .inspect_err(|error| log::warn!("tls: cannot share one tls setup: {error}"))
@@ -140,4 +183,119 @@ fn config() -> Option<ClientConfig> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Some(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A store that knows the authority of every server or of none.
+    #[derive(Debug)]
+    struct Store {
+        knows: bool,
+    }
+
+    impl ServerCertVerifier for Store {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            match self.knows {
+                true => Ok(ServerCertVerified::assertion()),
+                false => Err(CertificateError::UnknownIssuer.into()),
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    fn accepts(roots: &Roots) -> bool {
+        roots
+            .verify_server_cert(
+                &CertificateDer::from(Vec::new()),
+                &[],
+                &ServerName::try_from("music.test").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .is_ok()
+    }
+
+    fn roots(load: fn(Arc<CryptoProvider>) -> Loaded, current_for: Duration) -> Roots {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Roots::new(provider, load, current_for)
+    }
+
+    #[test]
+    fn an_authority_installed_later_is_found_without_a_restart() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let roots = roots(
+            |_| {
+                let knows = READS.fetch_add(1, Ordering::Relaxed) > 0;
+                Ok(Arc::new(Store { knows }))
+            },
+            Duration::ZERO,
+        );
+
+        assert!(accepts(&roots));
+        assert!(accepts(&roots));
+        assert_eq!(READS.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_store_that_could_not_be_read_is_read_again() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let roots = roots(
+            |_| match READS.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(rustls::Error::General("no roots".into())),
+                _ => Ok(Arc::new(Store { knows: true })),
+            },
+            Duration::ZERO,
+        );
+
+        assert!(!accepts(&roots));
+        assert!(accepts(&roots));
+    }
+
+    #[test]
+    fn an_untrusted_server_does_not_read_the_store_at_every_attempt() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let roots = roots(
+            |_| {
+                READS.fetch_add(1, Ordering::Relaxed);
+                Ok(Arc::new(Store { knows: false }))
+            },
+            Duration::from_secs(3600),
+        );
+
+        assert!(!accepts(&roots));
+        assert!(!accepts(&roots));
+        assert_eq!(READS.load(Ordering::Relaxed), 1);
+    }
 }
