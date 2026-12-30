@@ -1,4 +1,8 @@
 # sonora-core
+
+> **Yandex Music fork** — branch `feat/yandex` adds the `crates/yandex` provider on top of upstream.
+> Tests and notes are in [FORK.md](./FORK.md).
+
 This is the logic behind [Sonora](https://github.com/sonorahq/sonora), Sonora for iOS, and Sonora for Android.
 It has been moved from [sonorahq/sonora](https://github.com/sonorahq/sonora) to this repository to accommodate
 the mobile apps and potential future projects. The apps just draw the interface and keep its state, most of
