@@ -20,7 +20,10 @@ use crate::output::{self, Output};
 /// How many packets stay queued before a write blocks. This is what paces the decoder to real
 /// time; deeper rides out network hiccups, but the decoder's position runs this far ahead of
 /// what is heard.
-const QUEUED_CHUNKS: usize = 26;
+const QUEUED_CHUNKS: usize = 32;
+/// How many packets a decoder lets play out of a full queue before it fills it again. Waking once
+/// for several costs less than once for each, and the queue never falls under 26 between.
+const REFILL_CHUNKS: usize = 6;
 /// How many frames each piece of a flushed resampler tail is queued in.
 const TAIL_FRAMES: usize = 1024;
 /// How many played-out sample buffers are kept for the next packets. A clear retires the whole
@@ -485,6 +488,11 @@ impl Paced {
     /// that refuses, or one that cannot follow, changes nothing.
     pub fn follow_rate(&self, rate: u32) -> bool {
         output::follow_track_rate(rate)
+    }
+
+    /// How long a full queue that holds `queued` of sound plays before it is worth filling again.
+    pub fn refill(queued: Duration) -> Duration {
+        queued.mul_f64(REFILL_CHUNKS as f64 / QUEUED_CHUNKS as f64)
     }
 
     /// The short wait between looks at the queue, for a writer that has to see the moment a
