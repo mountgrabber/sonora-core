@@ -17,6 +17,7 @@ pub mod opus;
 pub mod output;
 pub mod radio;
 pub mod ranged;
+mod resample;
 pub mod sink;
 pub mod spectrum;
 pub mod stream;

@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
-use ardftsrc::RealtimeResampler;
 use rodio::{ChannelCount, SampleRate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::{Chain, PublishedFormat};
 use crate::feed::Player;
 use crate::output::{self, Output};
+use crate::resample::Resampler;
 
 /// How many packets stay queued before a write blocks. This is what paces the decoder to real
 /// time; deeper rides out network hiccups, but the decoder's position runs this far ahead of
@@ -359,8 +359,9 @@ struct Queue {
     /// Chunks appended and not yet played out or retired.
     live: Arc<AtomicUsize>,
     spares: Spares,
-    /// ardftsrc at its good preset, for every packet that is not at the device's rate.
-    resampler: RealtimeResampler,
+    /// What brings packets that are not at the device's rate to it, from the first such packet
+    /// until the stream ends or a packet at the device's rate comes.
+    resampler: Option<Resampler>,
     /// The cue generation the audio the resampler holds belongs to.
     generation: u32,
     /// Where the next chunk goes.
@@ -511,14 +512,6 @@ impl Paced {
 impl Queue {
     /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`.
     fn new(player: Arc<Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
-        // the input format is a placeholder: each packet starts a span in its own
-        let config = ardftsrc::PRESET_GOOD
-            .with_input_rate(rate as usize)
-            .with_output_rate(rate as usize)
-            .with_channels(2);
-        // rodio refuses a zero rate when the output opens, so the config is always valid
-        let resampler = RealtimeResampler::new(config)
-            .expect("PRESET_GOOD at the device's non-zero rate, in stereo, is a valid config");
         let generation = cue.generation.load(Ordering::Relaxed);
         Self {
             player,
@@ -527,7 +520,7 @@ impl Queue {
             cue,
             live: Arc::default(),
             spares: Spares::new(),
-            resampler,
+            resampler: None,
             generation,
             end: Place::first(),
             draining: false,
@@ -557,25 +550,28 @@ impl Queue {
             let tail = self.flush(born);
             return tail + self.append(packet, born);
         }
-        let resampler = &mut self.resampler;
         let channels = usize::from(packet.channels.get());
 
         // pieces about as long as the packet, so a resampled queue paces like the packets did
         let frames = packet.samples.len() / channels;
         let piece = (frames as u64 * u64::from(device)).div_ceil(u64::from(rate)) as usize;
-        let written = resampler.write_span(
-            rate as usize,
-            channels,
-            packet.samples.iter().map(|&sample| f64::from(sample)),
-        );
+        let tail = match &self.resampler {
+            Some(resampler) if !resampler.takes(rate, channels) => self.end_stream(piece, born),
+            _ => 0,
+        };
+        let written = match &mut self.resampler {
+            Some(resampler) => resampler.write(&packet.samples),
+            none => Resampler::new(rate, channels, device)
+                .and_then(|resampler| none.insert(resampler).write(&packet.samples)),
+        };
         // the resampler has copied what it needs, so the buffer goes round for the next packet
         self.spares.keep(packet.samples);
         if let Err(error) = written {
             log::error!("sink: cannot resample a packet: {error}");
-            resampler.reset();
-            return 0;
+            self.resampler = None;
+            return tail;
         }
-        self.queue_ready(piece, born)
+        tail + self.queue_ready(piece, born)
     }
 
     fn full(&self) -> bool {
@@ -585,24 +581,34 @@ impl Queue {
     /// `Paced::flush`, for audio written in cue generation `born`.
     fn flush(&mut self, born: u32) -> usize {
         self.forget_cleared(born);
-        let resampler = &mut self.resampler;
-        if resampler.is_empty() {
-            return 0;
-        }
         if self.cue.cleared() {
-            resampler.reset();
-            return 0;
+            self.resampler = None;
         }
-        if let Err(error) = resampler.finalize() {
-            log::error!("sink: cannot flush the resampler: {error}");
-            resampler.reset();
+        self.end_stream(TAIL_FRAMES, born)
+    }
+
+    /// Lets out what the resampler still holds in pieces of `frames` frames and gives its memory
+    /// back, and returns how many samples that added.
+    fn end_stream(&mut self, frames: usize, born: u32) -> usize {
+        let Some(resampler) = &mut self.resampler else {
             return 0;
-        }
-        self.queue_ready(TAIL_FRAMES, born)
+        };
+        let queued = match resampler.is_empty() {
+            true => 0,
+            false => match resampler.finish() {
+                Ok(()) => self.queue_ready(frames, born),
+                Err(error) => {
+                    log::error!("sink: cannot flush the resampler: {error}");
+                    0
+                }
+            },
+        };
+        self.resampler = None;
+        queued
     }
 
     fn held_back(&self) -> usize {
-        self.resampler.samples_outstanding()
+        self.resampler.as_ref().map_or(0, Resampler::outstanding)
     }
 
     /// `Paced::cut`. After a clear nothing is left to take back.
@@ -631,12 +637,15 @@ impl Queue {
     fn queue_ready(&mut self, frames: usize, born: u32) -> usize {
         let mut queued = 0;
         loop {
-            let Some(span) = self.resampler.read_span(frames) else {
+            let Some(resampler) = &mut self.resampler else {
                 return queued;
             };
-            let (channels, rate) = (span.channels() as u16, span.sample_rate() as u32);
+            let (channels, rate) = (resampler.channels() as u16, self.rate);
+            let Some(span) = resampler.read(frames) else {
+                return queued;
+            };
             let mut samples = self.spares.take(span.len());
-            samples.extend(span.map(|sample| sample as f32));
+            samples.extend(span);
             let Some(packet) = packet(samples, channels, rate) else {
                 continue;
             };
@@ -679,7 +688,9 @@ impl Queue {
         }
         self.generation = born;
         self.end = Place::first();
-        self.resampler.reset();
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
+        }
     }
 }
 
