@@ -1880,9 +1880,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// How long every clip of [`Clips`] plays. The decoder runs about 2.4 s ahead of the
+    /// How long every clip of [`Clips`] but one plays. The decoder runs about 3 s ahead of the
     /// output at 44.1 kHz, so a shorter clip ends before the join into it is heard.
     const CLIP: Duration = Duration::from_secs(4);
+    /// The track whose clip is over in less time than the decoder runs ahead of the sound.
+    const SHORT: &str = "short";
     /// How long a test waits for the engine before it fails.
     const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -1925,7 +1927,11 @@ mod tests {
 
         fn open(&self, id: &TrackId, clip: &Clip, _at: Duration) -> Option<Decoded> {
             self.opened.lock().unwrap().push((id.clone(), clip.load));
-            let media = sound::decode::Media::new(std::io::Cursor::new(silence(CLIP)));
+            let length = match id == SHORT {
+                true => CLIP / 8,
+                false => CLIP,
+            };
+            let media = sound::decode::Media::new(std::io::Cursor::new(silence(length)));
             let decoder = rodio::Decoder::builder().with_data(media).build().ok()?;
             Some(Decoded::new(decoder))
         }
@@ -2104,6 +2110,23 @@ mod tests {
             );
             let heard = after.await.ok().and_then(|event| event.id().cloned());
             assert_eq!(heard, replaced.then_some(three));
+        }
+    }
+
+    /// A track the decoder is through with before the one ahead of it is over still begins and
+    /// ends after that one has ended.
+    #[tokio::test]
+    #[ignore = "needs an audio output"]
+    async fn a_track_shorter_than_the_queue_ends_in_its_turn() {
+        let (player, mut events) = start(Clips::default(), config());
+        let (one, short) = (TrackId::from("one"), TrackId::from(SHORT));
+        player.load(&one, Duration::ZERO, false).unwrap();
+        player.preload(&short, true).unwrap();
+        for ended in [one, short] {
+            let next = until(&mut events, |event| {
+                matches!(event, PlaybackEvent::Ended { .. })
+            });
+            assert_eq!(next.await.id(), Some(&ended));
         }
     }
 
