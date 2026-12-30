@@ -140,11 +140,12 @@ pub struct LocalClient {
     pending_artists: PendingSaves,
 }
 
-/// Positions in a scan's lists by id, built once so a lookup by id costs a hash rather than a
-/// walk over the whole library. The first of two entries sharing an id wins, as a walk finds it.
+/// Positions in a scan's lists by id, built once so a lookup by id does not walk the whole
+/// library. The first of two entries sharing an id wins, as a walk finds it.
 #[derive(Default)]
 struct Lookup {
-    tracks: HashMap<TrackId, usize>,
+    /// The tracks that have an id, in the order of their ids. A map would hold every id again.
+    tracks: Vec<u32>,
     albums: HashMap<String, usize>,
     artists: HashMap<String, usize>,
     /// Each album's tracks in scan order.
@@ -159,8 +160,8 @@ impl Lookup {
     fn new(scanned: &Scanned) -> Self {
         let mut lookup = Self::default();
         for (at, track) in scanned.tracks.iter().enumerate() {
-            if let Some(id) = &track.id {
-                lookup.tracks.entry(id.clone()).or_insert(at);
+            if track.id.is_some() {
+                lookup.tracks.push(at as u32);
             }
             if let Some(album) = &track.album_id {
                 lookup
@@ -170,6 +171,9 @@ impl Lookup {
                     .push(at);
             }
         }
+        lookup
+            .tracks
+            .sort_by_key(|&at| scanned.tracks[at as usize].id.as_ref());
         for (at, album) in scanned.albums.iter().enumerate() {
             lookup.albums.entry(album.id.to_string()).or_insert(at);
         }
@@ -203,8 +207,14 @@ impl LocalClient {
 
     /// The track the library holds under `id` itself, ignoring moves.
     fn track_by_id(&self, id: &str) -> Option<&Track> {
-        let at = self.lookup.tracks.get(&TrackId::from(id))?;
-        self.scanned.tracks.get(*at)
+        let id = TrackId::from(id);
+        let track = |at: u32| &self.scanned.tracks[at as usize];
+        let first = self
+            .lookup
+            .tracks
+            .partition_point(|&at| track(at).id.as_ref() < Some(&id));
+        let found = track(*self.lookup.tracks.get(first)?);
+        (found.id.as_ref() == Some(&id)).then_some(found)
     }
 
     /// The album the library holds under `id` itself, ignoring moves.
