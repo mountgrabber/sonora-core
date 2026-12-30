@@ -45,9 +45,17 @@ const UPLOAD_LIMITS: CoverLimits = CoverLimits {
 /// Deezer, iTunes and MusicBrainz with the Cover Art Archive. A catalogue that lacks the album,
 /// or refuses or cannot be reached, hands over to the next. It is for a track whose own art
 /// cannot be handed to someone else, so a miss is `None` rather than an error.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ArtworkSearch {
     http: reqwest::Client,
+}
+
+impl Default for ArtworkSearch {
+    fn default() -> Self {
+        Self {
+            http: music::tls::client(),
+        }
+    }
 }
 
 /// What a lookup searches for. A track with an album is looked up by the album, so every track

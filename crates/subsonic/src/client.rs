@@ -2850,7 +2850,7 @@ fn release(version: &str) -> Option<(u32, u32)> {
 /// A client that never names the page it came from, since a signed address would hand the account to
 /// wherever the server redirects.
 fn unreferred() -> reqwest::Client {
-    reqwest::Client::builder()
+    music::tls::preconfigure(reqwest::Client::builder())
         .referer(false)
         .build()
         .unwrap_or_default()
@@ -2858,7 +2858,7 @@ fn unreferred() -> reqwest::Client {
 
 /// A client that stays on the server it asks.
 fn at_home() -> reqwest::Client {
-    reqwest::Client::builder()
+    music::tls::preconfigure(reqwest::Client::builder())
         .referer(false)
         .redirect(music::link::same_host())
         .build()
