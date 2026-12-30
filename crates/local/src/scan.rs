@@ -328,6 +328,8 @@ fn scan_running(
     scanned.albums = group_albums(&parsed, &looks);
     scanned.artists = group_artists(&parsed, &scanned.portraits, &scanned.albums);
     scanned.tracks = parsed.into_iter().map(|tagged| tagged.track).collect();
+    // The collect reuses the rows it came from, which are far larger than a track.
+    scanned.tracks.shrink_to_fit();
     music::share_text(&mut scanned.tracks);
     if !progress.live() {
         return Scanned::default();
