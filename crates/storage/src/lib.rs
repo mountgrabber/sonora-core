@@ -255,7 +255,26 @@ impl File {
         connection
             .busy_timeout(Duration::from_secs(5))
             .with_context(|| format!("cannot configure {}", self.what))?;
+        drop_lookaside(&connection);
         Ok(connection)
+    }
+}
+
+/// Gives back the 48 KiB sqlite sets aside for the small allocations of one connection. Every
+/// database keeps a connection open for the whole session and hardly any of them is ever busy.
+fn drop_lookaside(connection: &Connection) {
+    // Safety: the handle is live for the call, and without a buffer sqlite reads two integers.
+    let code = unsafe {
+        rusqlite::ffi::sqlite3_db_config(
+            connection.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            0,
+            0,
+        )
+    };
+    if code != rusqlite::ffi::SQLITE_OK {
+        log::debug!("storage: sqlite keeps its lookaside memory: {code}");
     }
 }
 
