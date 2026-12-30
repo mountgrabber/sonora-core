@@ -50,6 +50,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use crate::audio::{self, Chain};
+use crate::feed::{Player, feed};
 use output_hog::Hog;
 #[cfg(target_os = "linux")]
 use output_host::host;
@@ -1031,7 +1032,7 @@ impl Stream {
 /// mixer, and the stream closes once no output is left on it.
 pub(crate) struct Output {
     chain: Chain,
-    sink: Arc<rodio::Player>,
+    sink: Arc<Player>,
     /// What every chunk appended to `sink` publishes its format into.
     format: audio::PublishedFormat,
     device: Arc<Device>,
@@ -1046,7 +1047,7 @@ impl Output {
     pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
         let device = Device::acquire()?;
         device.listen(changed);
-        let (sink, source) = rodio::Player::new();
+        let (sink, source) = feed();
         let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
         device.add(chain.apply(source, format.clone(), device.info.format.rate, integer));
@@ -1059,7 +1060,7 @@ impl Output {
         })
     }
 
-    pub fn sink(&self) -> &Arc<rodio::Player> {
+    pub fn sink(&self) -> &Arc<Player> {
         &self.sink
     }
 

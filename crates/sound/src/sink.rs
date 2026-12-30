@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ardftsrc::RealtimeResampler;
-use rodio::{ChannelCount, SampleRate, Source};
+use rodio::{ChannelCount, SampleRate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::{Chain, PublishedFormat};
+use crate::feed::Player;
 use crate::output::{self, Output};
 
 /// How many packets stay queued before a write blocks. This is what paces the decoder to real
@@ -29,10 +30,6 @@ const SPARES: usize = QUEUED_CHUNKS + 2;
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 /// How often a watch looks for an output device to come back once none could be opened.
 const WATCH_POLL: Duration = Duration::from_secs(1);
-/// How many samples a chunk hands out before it adds them to the count of what was played. The
-/// count is the position every report reads, so it lags by at most this, under a millisecond at
-/// any rate a device runs at, for one atomic add where there was one per sample.
-const REPORT_EVERY: u32 = 64;
 
 /// What the cue does with the next write. It rides in an `AtomicU8`, so it converts at that
 /// boundary and stays a type everywhere else.
@@ -79,8 +76,8 @@ impl std::error::Error for Gone {}
 pub struct Cue {
     state: Arc<AtomicU8>,
     generation: Arc<AtomicU32>,
-    /// Samples that have reached the output since the last clear, taken in batches of
-    /// `REPORT_EVERY` and whatever a chunk has left when it ends.
+    /// Samples that have reached the output since the last clear, counted a run of the feed at a
+    /// time.
     played: Arc<AtomicU64>,
     written: UnboundedSender<()>,
 }
@@ -121,8 +118,8 @@ impl Cue {
         Admit::of(self.state.load(Ordering::Relaxed))
     }
 
-    /// Samples heard since the last clear, across every channel, short by fewer than
-    /// `REPORT_EVERY` of the chunk playing. A chunk that has ended has handed in all of its own.
+    /// Samples heard since the last clear, across every channel, short by the run of the chunk
+    /// playing, which is under a millisecond of it.
     pub fn played(&self) -> u64 {
         self.played.load(Ordering::Relaxed)
     }
@@ -209,10 +206,10 @@ struct Place {
     limit: Arc<AtomicU64>,
 }
 
-/// One packet in the output queue, which ends once the cue moves on a generation and counts
-/// itself out of `live` as it ends or drops. The last one out clears the published format, and
-/// its buffer goes back to the spares when it drops.
-struct Chunk {
+/// One packet in the output queue, which ends once the cue moves on a generation. When it drops it
+/// counts itself out of `live`, the last one out clears the published format, and its buffer goes
+/// back to the spares.
+pub(crate) struct Chunk {
     samples: Vec<f32>,
     /// The next sample to hand out.
     at: usize,
@@ -225,10 +222,8 @@ struct Chunk {
     generation: Arc<AtomicU32>,
     played: Arc<AtomicU64>,
     /// Samples handed out and not yet added to `played`.
-    unreported: u32,
+    unreported: usize,
     live: Arc<AtomicUsize>,
-    /// Whether the chunk still counts in `live`.
-    queued: bool,
     spares: Spares,
 }
 
@@ -266,14 +261,13 @@ impl Chunk {
             played: cue.played.clone(),
             unreported: 0,
             live: live.clone(),
-            queued: true,
             spares: spares.clone(),
         }
     }
 
     /// How many samples it still has to play, which is none once a clear has retired it or a cut
     /// took it back. A cut inside a frame leaves that frame whole, so the channels stay in step.
-    fn left(&self) -> usize {
+    pub fn left(&self) -> usize {
         if self.generation.load(Ordering::Relaxed) != self.born {
             return 0;
         }
@@ -291,77 +285,51 @@ impl Chunk {
         end.saturating_sub(self.at)
     }
 
-    /// Hands in what was played and counts the chunk out, once. What a retired chunk played
-    /// belongs to the old position, whose count the clear has set back to zero, so it is dropped.
-    fn end(&mut self) {
-        let unreported = std::mem::take(&mut self.unreported);
-        if unreported > 0 && self.generation.load(Ordering::Relaxed) == self.born {
-            self.played
-                .fetch_add(u64::from(unreported), Ordering::Relaxed);
-        }
-        if std::mem::replace(&mut self.queued, false)
-            && self.live.fetch_sub(1, Ordering::Relaxed) == 1
-        {
-            self.format.clear();
-        }
-    }
-}
-
-impl Iterator for Chunk {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        if self.left() == 0 {
-            self.end();
-            return None;
-        }
-        let sample = self.samples[self.at];
-        if self.at == 0 {
-            self.format.publish(self.rate, self.channels, self.born);
-        }
-        self.at += 1;
-        self.unreported += 1;
-        if self.unreported == REPORT_EVERY {
-            self.unreported = 0;
-            self.played
-                .fetch_add(u64::from(REPORT_EVERY), Ordering::Relaxed);
-        }
-        Some(sample)
-    }
-}
-
-impl Source for Chunk {
-    /// What is left of the packet, and nothing once a clear or a cut has retired it. rodio reads the
-    /// format again only where a span ends, so a span that ran on past this packet would play
-    /// the next one in this one's channel count.
-    ///
-    /// Note a rodio bug: rodio's trait docs ask for the whole span, but its queue and mixer
-    /// read this as what is left, so thats what we do here.
-    ///
-    /// TODO: When updating rodio, check if this behavior changed, and adjust this code accordingly.
-    fn current_span_len(&self) -> Option<usize> {
-        Some(self.left())
-    }
-
-    fn channels(&self) -> ChannelCount {
+    pub fn channels(&self) -> ChannelCount {
         self.channels
     }
 
-    fn sample_rate(&self) -> SampleRate {
+    pub fn rate(&self) -> SampleRate {
         self.rate
     }
 
-    fn total_duration(&self) -> Option<Duration> {
-        let nanos = 1_000_000_000u64.checked_mul(self.samples.len() as u64)?
-            / u64::from(self.rate.get())
-            / u64::from(self.channels.get());
-        Some(Duration::from_nanos(nanos))
+    /// Tells the chain the chunk's format as it starts playing, and nothing once it has.
+    pub fn announce(&self) {
+        if self.at == 0 {
+            self.format.publish(self.rate, self.channels, self.born);
+        }
+    }
+
+    /// Hands out the next sample, and the count of what was played with the `last` one of a run.
+    /// Only up to `left` samples may be asked for.
+    #[inline]
+    pub fn play(&mut self, last: bool) -> f32 {
+        let sample = self.samples[self.at];
+        self.at += 1;
+        self.unreported += 1;
+        if last {
+            self.report();
+        }
+        sample
+    }
+
+    /// Hands in what was played. What a retired chunk played belongs to the old position, whose
+    /// count the clear has set back to zero, so it is dropped.
+    fn report(&mut self) {
+        let unreported = std::mem::take(&mut self.unreported);
+        if unreported > 0 && self.generation.load(Ordering::Relaxed) == self.born {
+            self.played.fetch_add(unreported as u64, Ordering::Relaxed);
+        }
     }
 }
 
 impl Drop for Chunk {
+    /// The last chunk out leaves the queue empty, which the chain is told.
     fn drop(&mut self) {
-        self.end();
+        self.report();
+        if self.live.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.format.clear();
+        }
         self.spares.keep(std::mem::take(&mut self.samples));
     }
 }
@@ -379,7 +347,7 @@ pub struct Paced {
 /// once. A packet at another rate goes through the resampler, and one at the device's rate goes in
 /// as it is.
 struct Queue {
-    player: Arc<rodio::Player>,
+    player: Arc<Player>,
     /// Where every chunk appended to `player` publishes its format.
     format: PublishedFormat,
     /// The rate the device runs at.
@@ -534,7 +502,7 @@ impl Paced {
 
 impl Queue {
     /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`.
-    fn new(player: Arc<rodio::Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
+    fn new(player: Arc<Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
         // the input format is a placeholder: each packet starts a span in its own
         let config = ardftsrc::PRESET_GOOD
             .with_input_rate(rate as usize)
@@ -747,6 +715,7 @@ mod tests {
     use super::*;
     use crate::audio::{Meter, Volume};
     use crate::equalizer::{Curve, EqualizerWriter};
+    use crate::feed::feed;
     use crate::spectrum::{Analyzer, Spectrum};
 
     /// A stereo track comes out the same whichever way the mono one before it stopped: on its
@@ -756,19 +725,18 @@ mod tests {
     fn a_new_track_starts_on_a_fresh_frame() {
         let (cue, _) = Cue::new();
         let (live, spares) = (Arc::default(), Spares::new());
-        let append =
-            |player: &rodio::Player, format: &PublishedFormat, samples: &[f32], channels| {
-                let packet = packet(samples.to_vec(), channels, 48_000).unwrap();
-                player.append(Chunk::new(
-                    packet,
-                    Place::first(),
-                    cue.generation(),
-                    format,
-                    &cue,
-                    &live,
-                    &spares,
-                ));
-            };
+        let append = |player: &Player, format: &PublishedFormat, samples: &[f32], channels| {
+            let packet = packet(samples.to_vec(), channels, 48_000).unwrap();
+            player.append(Chunk::new(
+                packet,
+                Place::first(),
+                cue.generation(),
+                format,
+                &cue,
+                &live,
+                &spares,
+            ));
+        };
         let tone = |i: usize| (i as f32 * 0.05).sin();
         let mono: Vec<f32> = (0..256).map(tone).collect();
         let stereo: Vec<f32> = (1..1_025).flat_map(|i| [tone(i), 0.]).collect();
@@ -840,7 +808,7 @@ mod tests {
         for rate in [DEVICE, 44_100] {
             for following in [0, 6] {
                 let (cue, _) = Cue::new();
-                let (player, source) = rodio::Player::new();
+                let (player, source) = feed();
                 let format = PublishedFormat::default();
                 let mut queue = Queue::new(Arc::new(player), format, DEVICE, cue.clone());
                 let mut join: u64 = (0..6).map(|_| write(&mut queue, 0.25, rate)).sum();
@@ -875,7 +843,7 @@ mod tests {
     #[test]
     fn a_cut_inside_a_frame_leaves_the_frame_whole() {
         let (cue, _) = Cue::new();
-        let (player, source) = rodio::Player::new();
+        let (player, source) = feed();
         let format = PublishedFormat::default();
         let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
         queue.write(packet(vec![0.25; 101], 1, 48_000).unwrap());
@@ -886,8 +854,8 @@ mod tests {
     }
 
     /// A player and the chain its queue plays through, as an output opens them.
-    fn open() -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
-        let (player, queue) = rodio::Player::new();
+    fn open() -> (Player, impl Iterator<Item = f32>, PublishedFormat) {
+        let (player, queue) = feed();
         let format = PublishedFormat::default();
         let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
         let chain = Chain {
